@@ -4,9 +4,12 @@ from typing import List, Optional
 
 from tqdm import tqdm  # type: ignore[import-untyped]
 
-from src.chunking import PythonChunker, MarkdownChunker, DocumentChunk
-from src.indexing import CodeTokenizer, BM25Indexer
-from src.retrieval import Retriever
+from src.pipeline_helpers import (chunk_files, embeddings_path,
+                                  is_valid_alpha, build_retriever)
+from src.chunking import DocumentChunk
+from src.indexing import CodeTokenizer, BM25Indexer, ALLOWED_EXTS
+from src.incremental import run_incremental_update, save_initial_manifest
+from src.semantic import SemanticIndexer
 from src.generation import PromptBuilder, LLMEngine
 from src.evaluation import evaluate_search_results, validate_context_lengths
 from src.datamodels import (MinimalSource, MinimalSearchResults,
@@ -24,6 +27,8 @@ class RAGPipelineCLI:
         max_chunk_size: int = 2000,
         data_dir: str = "data/raw",
         save_dir: str = "data/processed",
+        semantic: bool = False,
+        incremental: bool = False,
     ) -> None:
         """
         Ingest the raw codebase and build the searchable BM25 index.
@@ -43,44 +48,14 @@ class RAGPipelineCLI:
             print(f"Error: Target directory '{data_dir}' does not exist.")
             return
 
-        python_chunker = PythonChunker(max_chunk_size=max_chunk_size)
-        markdown_chunker = MarkdownChunker(max_chunk_size=max_chunk_size)
-        c_cuda_chunker = MarkdownChunker(
-            max_chunk_size=max_chunk_size,
-            separators=['\n\n', '\n'],
-        )
-
-        c_cuda_exts = {'.cu', '.cuh', '.cpp', '.h', '.hpp', '.inl'}
-        allowed_exts = {'.py', '.md', '.txt'} | c_cuda_exts
-
         files_to_process = [
             f for f in raw_path.rglob('*')
-            if f.is_file() and f.suffix.lower() in allowed_exts
+            if f.is_file() and f.suffix.lower() in ALLOWED_EXTS
         ]
 
         print(f"Found {len(files_to_process)} files to ingest in {data_dir}/")
 
-        all_chunks: List[DocumentChunk] = []
-        for file_path in tqdm(files_to_process, desc="Chunking files"):
-            try:
-                str_path = str(file_path)
-
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-
-                suffix = file_path.suffix.lower()
-                if suffix == '.py':
-                    chunks = python_chunker.chunk(content, str_path)
-                elif suffix in c_cuda_exts:
-                    chunks = c_cuda_chunker.chunk(content, str_path)
-                else:
-                    chunks = markdown_chunker.chunk(content, str_path)
-
-                all_chunks.extend(chunks)
-
-            except Exception as e:
-                print(f"[ERROR] Failed to process {file_path}: {e}")
-
+        all_chunks = chunk_files(files_to_process, max_chunk_size)
         print(f"\nGenerated {len(all_chunks)} chunks. Building BM25 index...")
 
         tokenizer = CodeTokenizer()
@@ -91,6 +66,28 @@ class RAGPipelineCLI:
             processed_path.mkdir(parents=True, exist_ok=True)
             save_file = processed_path / "index.json"
             indexer.save(str(save_file))
+            emb_path = embeddings_path(str(save_file))
+            if semantic:
+                semantic_indexer = SemanticIndexer()
+                semantic_indexer.build_index(indexer.chunks)
+                semantic_indexer.save(str(emb_path))
+                print(f"Semantic index saved to {emb_path}")
+            elif emb_path.exists():
+                emb_path.unlink()
+
+            manifest_path = processed_path / "manifest.json"
+            if incremental:
+                saved_manifest = save_initial_manifest(
+                    file_paths=files_to_process,
+                    chunks=indexer.chunks,
+                    data_dir=data_dir,
+                    max_chunk_size=max_chunk_size,
+                    semantic=semantic,
+                    save_dir=processed_path,
+                )
+                print(f"Incremental manifest saved to {saved_manifest}")
+            elif manifest_path.exists():
+                manifest_path.unlink()
         except Exception as e:
             print(f"Error saving index: {e}")
             return
@@ -100,11 +97,26 @@ class RAGPipelineCLI:
             f"chunks under {save_dir}/"
         )
 
+    def update_index(
+        self,
+        save_dir: str = "data/processed",
+    ) -> None:
+        """
+        Incrementally update an existing index using the last saved config
+        in manifest.json (added, modified, and deleted files only).
+        """
+        run_incremental_update(
+            save_dir=save_dir,
+            chunk_files_fn=chunk_files,
+        )
+
     def search(
         self,
         query: str,
         k: int = 5,
         index_path: str = "data/processed/index.json",
+        mode: str = "lexical",
+        alpha: float = 0.7,
     ) -> None:
         """
         Return the top-k sources for a single query and print them.
@@ -122,6 +134,10 @@ class RAGPipelineCLI:
             print("No relevant sources found.")
             return
 
+        if not is_valid_alpha(alpha):
+            print("Error: --alpha must be a number between 0.0 and 1.0.")
+            return
+
         if not Path(index_path).is_file():
             print(
                 f"Error: Index file not found at {index_path}. "
@@ -129,17 +145,14 @@ class RAGPipelineCLI:
             )
             return
 
-        tokenizer = CodeTokenizer()
-        indexer = BM25Indexer(tokenizer=tokenizer)
-
         try:
-            indexer.load(index_path)
+            retriever = build_retriever(index_path, mode)
         except Exception as e:
-            print(f"Error loading index: {e}")
+            print(f"Error initializing search components: {e}")
             return
 
-        retriever = Retriever(lexical_indexer=indexer)
-        top_chunks = retriever.search(query=query_str, top_k=k)
+        top_chunks = retriever.search(query=query_str, top_k=k,
+                                      mode=mode, alpha=float(alpha))
 
         if not top_chunks:
             print("No relevant sources found.")
@@ -157,6 +170,8 @@ class RAGPipelineCLI:
         k: int = 5,
         save_directory: str = "",
         index_path: str = "data/processed/index.json",
+        mode: str = "lexical",
+        alpha: float = 0.7,
     ) -> None:
         """
         Run search over a whole dataset and write a StudentSearchResults JSON.
@@ -167,6 +182,10 @@ class RAGPipelineCLI:
 
         if not isinstance(k, int) or isinstance(k, bool) or k < 0:
             print("Error: --k must be a non-negative integer.")
+            return
+
+        if not is_valid_alpha(alpha):
+            print("Error: --alpha must be a number between 0.0 and 1.0.")
             return
 
         dataset_file = Path(dataset_path)
@@ -182,10 +201,7 @@ class RAGPipelineCLI:
             return
 
         try:
-            tokenizer = CodeTokenizer()
-            indexer = BM25Indexer(tokenizer=tokenizer)
-            indexer.load(index_path)
-            retriever = Retriever(lexical_indexer=indexer)
+            retriever = build_retriever(index_path, mode)
         except Exception as e:
             print(f"Error initializing search components: {e}")
             return
@@ -213,7 +229,8 @@ class RAGPipelineCLI:
             ):
                 top_chunks: List[DocumentChunk] = []
             else:
-                top_chunks = retriever.search(query=question_text, top_k=k)
+                top_chunks = retriever.search(query=question_text, top_k=k,
+                                              mode=mode, alpha=float(alpha))
 
             sources: List[MinimalSource] = [
                 MinimalSource(
@@ -252,6 +269,8 @@ class RAGPipelineCLI:
         query: str,
         k: int = 5,
         index_path: str = "data/processed/index.json",
+        mode: str = "lexical",
+        alpha: float = 0.7,
     ) -> None:
         """
         Answer a single query using the retrieved context and print it.
@@ -272,6 +291,10 @@ class RAGPipelineCLI:
             )
             return
 
+        if not is_valid_alpha(alpha):
+            print("Error: --alpha must be a number between 0.0 and 1.0.")
+            return
+
         if not Path(index_path).is_file():
             print(
                 f"Error: Index file not found at {index_path}. "
@@ -281,15 +304,13 @@ class RAGPipelineCLI:
 
         # 1. Retrieval stage
         try:
-            tokenizer = CodeTokenizer()
-            indexer = BM25Indexer(tokenizer=tokenizer)
-            indexer.load(index_path)
-            retriever = Retriever(lexical_indexer=indexer)
+            retriever = build_retriever(index_path, mode)
         except Exception as e:
             print(f"Error initializing search components: {e}")
             return
 
-        top_chunks = retriever.search(query=query_str, top_k=k)
+        top_chunks = retriever.search(query=query_str, top_k=k,
+                                      mode=mode, alpha=float(alpha))
 
         if not top_chunks:
             print(

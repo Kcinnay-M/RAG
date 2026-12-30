@@ -8,6 +8,10 @@ from collections import Counter
 from src.chunking import DocumentChunk
 
 
+C_CUDA_EXTS = {".cu", ".cuh", ".cpp", ".h", ".hpp", ".inl"}
+ALLOWED_EXTS = {".py", ".md", ".txt"} | C_CUDA_EXTS
+
+
 class CodeTokenizer:
     """
     A specialized tokenizer for source code and technical documentation.
@@ -143,6 +147,72 @@ class BM25Indexer:
             else 0.0
         )
 
+    def update_index(
+        self,
+        kept_indices: List[int],
+        new_chunks: List[DocumentChunk],
+        common_root: Optional[Path] = None,
+        path_weight: int = 3,
+    ) -> List[DocumentChunk]:
+        """
+        Incrementally update the BM25 index by keeping chunks at kept_indices,
+        tokenizing only new_chunks, and recomputing global doc_freqs and avgdl.
+        Returns the list of newly accepted (non-empty) chunks.
+        """
+        if any(idx < 0 or idx >= len(self.chunks) for idx in kept_indices):
+            raise IndexError("kept_indices contains an out-of-range index.")
+
+        kept_chunks = [self.chunks[i] for i in kept_indices]
+        kept_term_freqs = [self.chunk_term_freqs[i] for i in kept_indices]
+        kept_lengths = [self.chunk_lengths[i] for i in kept_indices]
+
+        effective_root = common_root
+        if effective_root is None and path_weight > 0:
+            effective_root = self._compute_common_root(
+                kept_chunks + new_chunks
+            )
+
+        accepted_new_chunks: List[DocumentChunk] = []
+        new_term_freqs: List[Dict[str, int]] = []
+        new_lengths: List[int] = []
+
+        for chunk in new_chunks:
+            content_tokens = self.tokenizer.tokenize(chunk.content)
+            if not content_tokens:
+                continue
+
+            if path_weight > 0:
+                path_tokens = self._tokenize_file_path(
+                    chunk.file_path, effective_root
+                )
+                tokens = content_tokens + (path_tokens * path_weight)
+            else:
+                tokens = content_tokens
+
+            accepted_new_chunks.append(chunk)
+            new_lengths.append(len(tokens))
+            new_term_freqs.append(dict(Counter(tokens)))
+
+        self.chunks = kept_chunks + accepted_new_chunks
+        self.chunk_term_freqs = kept_term_freqs + new_term_freqs
+        self.chunk_lengths = kept_lengths + new_lengths
+
+        new_doc_freqs: Dict[str, int] = Counter()
+        for term_freqs in self.chunk_term_freqs:
+            for unique_token in term_freqs.keys():
+                new_doc_freqs[unique_token] += 1
+
+        self.doc_freqs = new_doc_freqs
+        self.total_chunks = len(self.chunks)
+        total_length = sum(self.chunk_lengths)
+        self.avgdl = (
+            total_length / self.total_chunks
+            if self.total_chunks > 0
+            else 0.0
+        )
+
+        return accepted_new_chunks
+
     def _score_single_chunk(
         self, chunk_idx: int, query_idfs: Dict[str, float],
         k1: float, b: float,
@@ -160,21 +230,6 @@ class BM25Indexer:
                 score += idf * (numerator / denominator)
 
         return score
-
-    def _compute_query_idfs(self, query: str) -> Dict[str, float]:
-        """Tokenize the query and precalculate the IDF for each useful term."""
-        query_tokens = self.tokenizer.tokenize(query)
-        query_idfs: Dict[str, float] = {}
-
-        for token in query_tokens:
-            if token not in query_idfs:
-                n_q = self.doc_freqs.get(token, 0)
-                if n_q > 0:
-                    idf = math.log(((self.total_chunks - n_q + 0.5
-                                     ) / (n_q + 0.5)) + 1.0)
-                    query_idfs[token] = idf
-
-        return query_idfs
 
     def get_scores(
         self, query: str, k1: float = 1.5, b: float = 0.75
@@ -198,6 +253,21 @@ class BM25Indexer:
                 chunk_scores.append((self.chunks[i], score))
 
         return chunk_scores
+
+    def _compute_query_idfs(self, query: str) -> Dict[str, float]:
+        """Tokenize the query and precalculate the IDF for each useful term."""
+        query_tokens = self.tokenizer.tokenize(query)
+        query_idfs: Dict[str, float] = {}
+
+        for token in query_tokens:
+            if token not in query_idfs:
+                n_q = self.doc_freqs.get(token, 0)
+                if n_q > 0:
+                    idf = math.log(((self.total_chunks - n_q + 0.5
+                                     ) / (n_q + 0.5)) + 1.0)
+                    query_idfs[token] = idf
+
+        return query_idfs
 
     def save(self, file_path: str) -> None:
         """Serializes the entire index in JSON format."""
